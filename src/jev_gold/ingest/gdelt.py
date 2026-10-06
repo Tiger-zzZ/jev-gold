@@ -14,7 +14,7 @@ import io
 import re
 import time
 import zipfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -173,7 +173,7 @@ def _get_bytes(url: str, timeout: int = 120) -> bytes:
     raise RuntimeError(f"download failed: {url}") from last_exc
 
 
-def conflict_pulse_for_date(day: datetime) -> dict[str, Any]:
+def conflict_pulse_for_date(day: date) -> dict[str, Any]:
     """日频历史文件：https://data.gdeltproject.org/events/YYYYMMDD.export.CSV.zip"""
     stamp = day.strftime("%Y%m%d")
     fname = f"{stamp}.export.CSV.zip"

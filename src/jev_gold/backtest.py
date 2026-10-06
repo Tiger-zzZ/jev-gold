@@ -1,7 +1,7 @@
 """事件窗口回测：每个窗口一次 Jev 调用（不是全历史 15min 回放）。
 
 对每个事件日：
-  GDELT 日频脉搏 + FRED as-of + 金价动量 → Jev 三问 → 门控
+  前一天 GDELT 日频脉搏 + FRED 历史版本 + 金价动量 → Jev 三问 → 门控
   用随后 1d/5d 金价变动做事后标签（方向命中、校准分桶）。
 
 定位：校准与管线验证，不是盈利证明。
@@ -12,7 +12,7 @@ import argparse
 import csv
 import json
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -75,24 +75,25 @@ EVENTS: list[dict[str, str]] = [
 def _gold_history():
     import yfinance as yf
 
-    # 回测优先 GLD：GC=F 在部分环境会返回 possibly delisted。
-    for symbol in ("GLD", "GC=F"):
-        hist = yf.Ticker(symbol).history(start="2022-01-01", interval="1d")
-        closes = hist["Close"].dropna()
-        if not closes.empty:
-            closes.index = closes.index.tz_localize(None) if closes.index.tz is not None else closes.index
-            closes.index = closes.index.normalize()
-            return symbol, closes
-    raise RuntimeError("no gold price history from yfinance (GLD/GC=F)")
+    # Start early enough for the first January window's 20-session momentum.
+    hist = yf.Ticker("GLD").history(start="2021-11-01", interval="1d", auto_adjust=False)
+    closes = hist["Close"].dropna()
+    if closes.empty:
+        raise RuntimeError("Missing GLD history. A futures series cannot label GLD forecasts.")
+    if closes.index.tz is not None:
+        closes.index = closes.index.tz_localize(None)
+    closes.index = closes.index.normalize()
+    return "GLD", closes
 
 
-def _price_at(closes, day: datetime) -> tuple[float | None, Any]:
-    idx = closes.index
-    on_or_after = idx[idx >= day.replace(hour=0, minute=0, second=0, microsecond=0)]
-    if len(on_or_after) == 0:
+def _price_at(closes, day: date) -> tuple[float | None, Any]:
+    """At the end of a weekend or holiday, only the previous close is known."""
+    import pandas as pd
+
+    pos = closes.index.searchsorted(pd.Timestamp(day), side="right") - 1
+    if pos < 0:
         return None, None
-    ts = on_or_after[0]
-    return float(closes.loc[ts]), ts
+    return float(closes.iloc[pos]), closes.index[pos]
 
 
 def _fwd_return(closes, start_ts, days: int) -> float | None:
@@ -149,17 +150,17 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
             rows.append(existing[ev["id"]])
             print(f"[{ev['id']}] resume skip (jev_ok)", flush=True)
             continue
-        day = datetime.strptime(ev["date"], "%Y-%m-%d")
+        day = date.fromisoformat(ev["date"])
+        yesterday = day - timedelta(days=1)
         print(f"[{ev['id']}] {ev['date']} {ev['kind']} …", flush=True)
         try:
-            pulse = gdelt.conflict_pulse_for_date(day)
+            pulse = gdelt.conflict_pulse_for_date(yesterday)
             pulse_ok = True
         except Exception as exc:
             print(f"  GDELT fail: {exc}", file=sys.stderr, flush=True)
             pulse, pulse_ok = {"source": "missing", "error": str(exc)}, False
 
-        as_of = (day - timedelta(days=1)).strftime("%Y-%m-%d")
-        macro = fred.macro_snapshot(cfg.fred_api_key, as_of=as_of)
+        macro = fred.macro_snapshot(cfg.fred_api_key, as_of=yesterday)
 
         last, px_ts = _price_at(closes, day)
         prev_ts = None
@@ -175,17 +176,19 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
             "symbol": symbol,
             "last": round(last, 2) if last is not None else None,
             "change_24h_pct": None,
-            "change_7d_pct": change_5d,
+            "change_5d_pct": change_5d,
             "as_of": str(px_ts) if px_ts is not None else None,
         }
 
-        now = datetime(day.year, day.month, day.day, 18, 0, tzinfo=timezone.utc)
+        now = datetime(day.year, day.month, day.day, 23, 59, tzinfo=timezone.utc)
         state = build_state(pulse, [], macro, price, now=now)
         state["event"] = {"id": ev["id"], "kind": ev["kind"], "note": ev["note"]}
 
         result = None
         jev_ok = False
-        if not pulse_ok:
+        if last is None:
+            action, reason = "hold", "skip_jev: missing GLD close"
+        elif not pulse_ok:
             action, reason = "hold", "skip_jev: GDELT pulse missing (would contaminate calibration)"
         else:
             try:
@@ -213,6 +216,7 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
             "dollar_index": macro.get("dollar_index"),
             "days_to_next_fomc": state["macro"].get("days_to_next_fomc"),
             "gold_last": price["last"],
+            "price_date": None if px_ts is None else px_ts.date().isoformat(),
             "gold_chg_5d_prior_pct": change_5d,
             "risk": result.geopolitical_risk if result else None,
             "risk_conf": result.geopolitical_risk_confidence if result else None,

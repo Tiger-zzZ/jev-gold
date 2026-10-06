@@ -33,6 +33,7 @@ class BuildStateTests(unittest.TestCase):
         now = datetime(2022, 2, 24, 18, 0, tzinfo=timezone.utc)
         state = build_state({}, [], {}, {}, now=now)
         self.assertEqual(state["macro"]["days_to_next_fomc"], 20)
+        self.assertIn("GLD", build_state({}, [], {}, {"symbol": "GLD"})["asset"])
         self.assertEqual(state["asset"], "gold (COMEX GC=F front month, USD)")
 
 

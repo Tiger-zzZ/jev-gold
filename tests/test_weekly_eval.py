@@ -97,11 +97,12 @@ class RunSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with patch("jev_gold.weekly_eval.wednesdays", return_value=[date(2022, 2, 23)]), \
                  patch("jev_gold.weekly_eval._gold_history", return_value=("GLD", closes)), \
-                 patch("jev_gold.weekly_eval.gdelt.conflict_pulse_for_date", return_value=pulse), \
+                 patch("jev_gold.weekly_eval.gdelt.conflict_pulse_for_date", return_value=pulse) as fetch, \
                  patch("jev_gold.weekly_eval.time.sleep"):
                 run(cfg, Path(td), resume=False)
             rows = json.loads((Path(td) / "weekly_eval.json").read_text())
             md = (Path(td) / "weekly_eval.md").read_text()
+        fetch.assert_called_once_with(date(2022, 2, 22))
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertTrue(row["jev_ok"])

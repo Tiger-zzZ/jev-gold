@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from .backtest import _gold_history
+from .backtest import _fwd_return, _gold_history, _price_at
 from .config import Config
 from .ingest import fred, gdelt
 from .judge import QUESTIONS_V2, make_judge
@@ -97,42 +97,23 @@ def _pct(a: float | None, b: float | None) -> float | None:
     return round((a / b - 1.0) * 100.0, 3)
 
 
-def _close_at(closes, day: date) -> tuple[int, float] | None:
-    """事件日（或之后最近交易日）收盘。返回 (位置索引, 价格)。"""
-    import pandas as pd
+def _build_state(day: date, closes, pos: int, macro: dict[str, float | None]) -> dict[str, Any]:
+    last = float(closes.iloc[pos])
 
-    pos = closes.index.searchsorted(pd.Timestamp(day))
-    if pos >= len(closes):
-        return None
-    return pos, float(closes.iloc[pos])
-
-
-def _build_state(day: date, closes, macro_series: dict[str, dict[str, float]]) -> dict[str, Any] | None:
-    found = _close_at(closes, day)
-    if found is None:
-        return None
-    pos, last = found
     def back(n: int) -> float | None:
         return float(closes.iloc[pos - n]) if pos - n >= 0 else None
 
-    ry = macro_series.get("real_yield_10y", {})
-    dxy = macro_series.get("dollar_index", {})
     return {
-        "as_of": f"{day.isoformat()}T18:00:00+00:00",
+        "as_of": f"{day.isoformat()}T23:59:00+00:00",
         "asset": "GLD ETF (USD), proxy for gold spot price",
         "gld_last": round(last, 2),
+        "price_date": closes.index[pos].date().isoformat(),
         "recent_gld_returns_pct": {
             "1d": _pct(last, back(1)),
             "5d": _pct(last, back(5)),
             "20d": _pct(last, back(20)),
         },
-        "macro": {
-            "real_yield_10y": fred.level_at(ry, day),
-            "real_yield_10y_chg_20d": fred.change_20d(ry, day),
-            "dollar_index": fred.level_at(dxy, day),
-            "dollar_index_chg_20d": fred.change_20d(dxy, day),
-            "days_to_next_fomc": _days_to_next_fomc(day),
-        },
+        "macro": {**macro, "days_to_next_fomc": _days_to_next_fomc(day)},
     }
 
 
@@ -148,15 +129,6 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
     existing = _load_existing(json_path) if resume else {}
 
     _, closes = _gold_history()
-    macro_series: dict[str, dict[str, float]] = {}
-    if cfg.fred_api_key:
-        for name, sid in fred.SERIES.items():
-            try:
-                macro_series[name] = fred.series_history(cfg.fred_api_key, sid)
-            except Exception as exc:
-                print(f"[degrade] FRED {sid} 拉取失败：{exc}", file=sys.stderr)
-                macro_series[name] = {}
-
     judge = make_judge(
         cfg.judge_backend,
         api_key=cfg.jev_api_key,
@@ -171,27 +143,29 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
         if key in existing:
             rows.append(existing[key])
             continue
-        state = _build_state(day, closes, macro_series)
-        if state is None:
+        _, px_ts = _price_at(closes, day)
+        if px_ts is None:
             print(f"[{key}] 无价格，跳过", flush=True)
             continue
+        yesterday = day - timedelta(days=1)
         try:
-            pulse = gdelt.conflict_pulse_for_date(day)
+            pulse = gdelt.conflict_pulse_for_date(yesterday)
             time.sleep(DOWNLOAD_POLITE_S)
         except Exception as exc:
             print(f"[{key}] GDELT 失败，跳过 Jev：{exc}", file=sys.stderr, flush=True)
             continue
+        macro = fred.macro_snapshot(cfg.fred_api_key, as_of=yesterday, include_changes=True)
+        state = _build_state(day, closes, closes.index.get_loc(px_ts), macro)
         state["conflict_news_pulse"] = {
+            "date": yesterday.isoformat(),
             "events_total": pulse.get("events_total"),
             "conflict_share": pulse.get("conflict_share"),
             "goldstein_mean_conflict": pulse.get("goldstein_mean_conflict"),
             "avgtone_mean_all": pulse.get("avgtone_mean_all"),
         }
 
-        pos, _ = _close_at(closes, day)
-        last = float(closes.iloc[pos])
-        fwd_1d = _pct(float(closes.iloc[pos + 1]), last) if pos + 1 < len(closes) else None
-        fwd_5d = _pct(float(closes.iloc[pos + 5]), last) if pos + 5 < len(closes) else None
+        fwd_1d = _fwd_return(closes, px_ts, 1)
+        fwd_5d = _fwd_return(closes, px_ts, 5)
 
         try:
             answers = judge.ask(state, QUESTIONS_V2)
@@ -211,6 +185,7 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
             "ret_5d": state["recent_gld_returns_pct"]["5d"],
             "ret_20d": state["recent_gld_returns_pct"]["20d"],
             "gld_last": state["gld_last"],
+            "price_date": state["price_date"],
             **{f"macro_{k}": v for k, v in state["macro"].items()},
             **{f"pulse_{k}": v for k, v in state["conflict_news_pulse"].items()},
             "risk": None if score is None else int(round(float(score))),

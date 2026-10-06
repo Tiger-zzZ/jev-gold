@@ -6,13 +6,43 @@ import json
 import tempfile
 import unittest
 import zipfile
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from jev_gold.backtest import EVENTS, _bucket, _direction_hit, _write_md, run
+import pandas as pd
+import requests
+
+from jev_gold.backtest import EVENTS, _bucket, _direction_hit, _fwd_return, _price_at, _write_md, run
+from jev_gold.ingest.fred import macro_snapshot
 from jev_gold.config import Config
 from jev_gold.ingest.gdelt import pulse_from_zip_bytes
 from jev_gold.judge import MockJudge
+
+
+class TimingTests(unittest.TestCase):
+    def test_weekend_uses_friday_and_scores_from_that_close(self):
+        closes = pd.Series([100, 102], index=pd.to_datetime(["2023-10-06", "2023-10-09"]))
+        last, ts = _price_at(closes, date(2023, 10, 7))
+        self.assertEqual(last, 100)
+        self.assertEqual(_fwd_return(closes, ts, 1), 2)
+        self.assertEqual(_price_at(closes, date(2023, 10, 5)), (None, None))
+
+    @patch("jev_gold.ingest.fred.requests.get")
+    def test_historical_macro_uses_past_vintage(self, get):
+        get.return_value.json.return_value = {
+            "observations": [{"value": str(i)} for i in range(30, 0, -1)]
+        }
+        macro = macro_snapshot("test", date(2023, 10, 6), include_changes=True)
+        self.assertEqual(macro["real_yield_10y_chg_20d"], 20)
+        for call in get.call_args_list:
+            for key in ("realtime_start", "realtime_end", "observation_end"):
+                self.assertEqual(call.kwargs["params"][key], "2023-10-06")
+
+    @patch("jev_gold.ingest.fred.requests.get", side_effect=requests.HTTPError("private URL"))
+    def test_historical_failure_does_not_echo_request_url(self, get):
+        with self.assertRaisesRegex(RuntimeError, "^FRED DFII10 unavailable for 2023-10-06$"):
+            macro_snapshot("test", date(2023, 10, 6))
 
 
 class DirectionHitTests(unittest.TestCase):
@@ -109,8 +139,6 @@ class SkipJevWhenPulseMissingTests(unittest.TestCase):
             db_path=":memory:",
             judge_backend="mock",
         )
-        import pandas as pd
-
         idx = pd.date_range("2022-02-20", periods=20, freq="D")
         closes = pd.Series(range(100, 120), index=idx, dtype=float)
         one = [EVENTS[0]]

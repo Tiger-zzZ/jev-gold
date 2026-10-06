@@ -38,7 +38,7 @@ def build_state(
     now = now or datetime.now(timezone.utc)
     return {
         "as_of": now.isoformat(timespec="seconds"),
-        "asset": "gold (COMEX GC=F front month, USD)",
+        "asset": "GLD ETF (USD)" if price.get("symbol") == "GLD" else "gold (COMEX GC=F front month, USD)",
         "conflict_news_pulse": pulse,
         "gold_headlines_3h": headlines,
         "macro": {**macro, "days_to_next_fomc": _days_to_next_fomc(now.date())},
