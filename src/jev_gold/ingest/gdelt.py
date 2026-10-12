@@ -149,28 +149,18 @@ def conflict_pulse() -> dict[str, Any]:
 
 
 def _get_bytes(url: str, timeout: int = 120) -> bytes:
-    """大文件下载：https 失败则回退 http，并重试。"""
-    last_exc: Exception | None = None
-    candidates = [url]
-    if url.startswith("https://"):
-        candidates.append("http://" + url[len("https://"):])
-    for candidate in candidates:
-        for attempt in range(3):
-            try:
-                resp = requests.get(candidate, headers=UA, timeout=timeout, stream=True)
-                resp.raise_for_status()
-                chunks: list[bytes] = []
-                for chunk in resp.iter_content(chunk_size=1 << 16):
-                    if chunk:
-                        chunks.append(chunk)
-                data = b"".join(chunks)
-                if len(data) < 1000:
-                    raise RuntimeError(f"download too small ({len(data)} bytes): {candidate}")
-                return data
-            except Exception as exc:
-                last_exc = exc
-                time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"download failed: {url}") from last_exc
+    for attempt in range(3):
+        try:
+            resp = requests.get(url, headers=UA, timeout=timeout)
+            resp.raise_for_status()
+            return resp.content
+        except requests.HTTPError as exc:
+            if exc.response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(1.5 * (attempt + 1))
 
 
 def conflict_pulse_for_date(day: date) -> dict[str, Any]:
@@ -178,14 +168,16 @@ def conflict_pulse_for_date(day: date) -> dict[str, Any]:
     stamp = day.strftime("%Y%m%d")
     fname = f"{stamp}.export.CSV.zip"
     cache_path = CACHE_DIR / fname
-    if cache_path.exists() and cache_path.stat().st_size > 1000:
+    cached = cache_path.exists() and cache_path.stat().st_size > 1000
+    if cached:
         content = cache_path.read_bytes()
     else:
         url = f"https://data.gdeltproject.org/events/{fname}"
         content = _get_bytes(url)
+    pulse = pulse_from_zip_bytes(content, "gdelt_events_daily")
+    if not cached:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cache_path.write_bytes(content)
-    pulse = pulse_from_zip_bytes(content, "gdelt_events_daily")
     pulse["file"] = fname
     return pulse
 

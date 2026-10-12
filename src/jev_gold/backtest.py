@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from . import checkpoint
 from .config import Config
 from .gate import decide
 from .ingest import fred, gdelt
@@ -124,17 +124,11 @@ def _direction_hit(choice: str | None, fwd: float | None) -> str | None:
     return "hit" if choice == actual else "miss"
 
 
-def _load_existing(path: Path) -> dict[str, dict[str, Any]]:
-    if not path.exists():
-        return {}
-    data = json.loads(path.read_text())
-    return {row["id"]: row for row in data if row.get("jev_ok")}
-
-
 def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "event_study.json"
-    existing = _load_existing(json_path) if resume else {}
+    info = checkpoint.run_info(cfg)
+    existing = checkpoint.load(json_path, "id", info) if resume else {}
     rerun = rerun or set()
     symbol, closes = _gold_history()
     judge = make_judge(
@@ -142,13 +136,13 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
         api_key=cfg.jev_api_key,
         base_url=cfg.jev_base_url,
         model=cfg.jev_model,
-    ) if cfg.judge_backend == "jev" else make_judge("mock")
+    )
 
     rows: list[dict[str, Any]] = []
     for ev in EVENTS:
         if ev["id"] in existing and ev["id"] not in rerun:
             rows.append(existing[ev["id"]])
-            print(f"[{ev['id']}] resume skip (jev_ok)", flush=True)
+            print(f"[{ev['id']}] resume skip (judge_ok)", flush=True)
             continue
         day = date.fromisoformat(ev["date"])
         yesterday = day - timedelta(days=1)
@@ -185,7 +179,7 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
         state["event"] = {"id": ev["id"], "kind": ev["kind"], "note": ev["note"]}
 
         result = None
-        jev_ok = False
+        judge_ok = False
         if last is None:
             action, reason = "hold", "skip_jev: missing GLD close"
         elif not pulse_ok:
@@ -194,7 +188,7 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
             try:
                 result = judge.evaluate(state)
                 action, reason = decide(result)
-                jev_ok = True
+                judge_ok = True
             except Exception as exc:
                 print(f"  Jev fail: {exc}", file=sys.stderr, flush=True)
                 action, reason = "hold", f"jev_error:{exc}"
@@ -204,11 +198,12 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
         choice = result.news_direction if result else None
         conf = result.news_direction_confidence if result else None
         row = {
+            "run": info,
             "id": ev["id"],
             "date": ev["date"],
             "kind": ev["kind"],
             "note": ev["note"],
-            "jev_ok": jev_ok,
+            "judge_ok": judge_ok,
             "conflict_share": pulse.get("conflict_share"),
             "goldstein": pulse.get("goldstein_mean_conflict"),
             "tone": pulse.get("avgtone_mean_all"),
@@ -238,11 +233,12 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
             f"fwd1d={r1} hit1d={row['hit_1d']}",
             flush=True,
         )
-        json_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+        existing[row["id"]] = row
+        checkpoint.save(json_path, existing)
 
     csv_path = out_dir / "event_study.csv"
     md_path = out_dir / "event_study.md"
-    json_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+    checkpoint.save(json_path, existing)
     _write_csv(csv_path, rows)
     _write_md(md_path, rows, judge.name)
     print(f"wrote {json_path}\nwrote {csv_path}\nwrote {md_path}", flush=True)
@@ -274,7 +270,7 @@ def _bucket(conf: float | None) -> str | None:
 
 
 def _write_md(path: Path, rows: list[dict[str, Any]], judge: str) -> None:
-    ok = [r for r in rows if r.get("jev_ok")]
+    ok = [r for r in rows if r.get("judge_ok")]
     hits1 = [r for r in ok if r.get("hit_1d") in ("hit", "miss")]
     hits5 = [r for r in ok if r.get("hit_5d") in ("hit", "miss")]
     n1 = sum(1 for r in hits1 if r["hit_1d"] == "hit")
@@ -327,7 +323,7 @@ def _write_md(path: Path, rows: list[dict[str, Any]], judge: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Jev gold event-window backtest")
     parser.add_argument("--out", default="reports", help="output directory")
-    parser.add_argument("--resume", action="store_true", help="reuse jev_ok rows, only retry the rest")
+    parser.add_argument("--resume", action="store_true", help="reuse judge_ok rows, only retry the rest")
     parser.add_argument(
         "--rerun",
         action="append",

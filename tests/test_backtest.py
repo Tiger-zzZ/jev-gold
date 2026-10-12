@@ -102,13 +102,13 @@ class PulseParserTests(unittest.TestCase):
 class WriteMdTests(unittest.TestCase):
     def test_hit_rate_excludes_neutral_and_skips(self):
         rows = [
-            {"jev_ok": True, "hit_1d": "hit", "hit_5d": "miss", "direction_conf": 0.5,
+            {"judge_ok": True, "hit_1d": "hit", "hit_5d": "miss", "direction_conf": 0.5,
              "date": "2022-02-24", "kind": "geo", "direction": "bullish_gold",
              "risk": 3, "gate": "hold", "fwd_1d_pct": 1.0, "conflict_share": 0.2},
-            {"jev_ok": True, "hit_1d": "neutral_call", "hit_5d": "neutral_call", "direction_conf": 0.2,
+            {"judge_ok": True, "hit_1d": "neutral_call", "hit_5d": "neutral_call", "direction_conf": 0.2,
              "date": "2022-09-26", "kind": "geo", "direction": "neutral",
              "risk": 2, "gate": "hold", "fwd_1d_pct": 0.2, "conflict_share": 0.1},
-            {"jev_ok": False, "hit_1d": None, "hit_5d": None, "direction_conf": None,
+            {"judge_ok": False, "hit_1d": None, "hit_5d": None, "direction_conf": None,
              "date": "2023-01-01", "kind": "geo", "direction": None,
              "risk": None, "gate": "hold", "fwd_1d_pct": None, "conflict_share": None},
         ]
@@ -151,7 +151,7 @@ class SkipJevWhenPulseMissingTests(unittest.TestCase):
                 run(cfg, Path(td), resume=False)
             row = json.loads((Path(td) / "event_study.json").read_text())[0]
         self.assertEqual(called["n"], 0)
-        self.assertFalse(row["jev_ok"])
+        self.assertFalse(row["judge_ok"])
         self.assertEqual(row["gate"], "hold")
         self.assertIn("skip_jev", row["gate_reason"])
 

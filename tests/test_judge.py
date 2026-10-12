@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
-from jev_gold.judge import JevJudge, MockJudge, QUESTIONS, _to_api_questions
+import requests
+
+from jev_gold.judge import JevJudge, MockJudge, QUESTIONS, QUESTIONS_V2, _to_api_questions
 
 
 class ToApiQuestionsTests(unittest.TestCase):
@@ -49,6 +52,45 @@ class ParseTests(unittest.TestCase):
         }
         result = JevJudge._parse(payload)
         self.assertEqual(result.fed_repricing, 0.12)
+
+
+class RequestTests(unittest.TestCase):
+    @patch("jev_gold.judge.requests.post")
+    def test_keep_full_payload_and_usage(self, post):
+        response = post.return_value
+        response.status_code = 200
+        payload = {"answers": MockJudge().ask({}, QUESTIONS), "usage": {"input_tokens": 42}}
+        response.json.return_value = payload
+        result = JevJudge("test", None).evaluate({})
+        self.assertEqual(result.raw, payload)
+
+    @patch("jev_gold.judge.requests.post")
+    def test_missing_or_invalid_predictions_cannot_be_scored(self, post):
+        post.return_value.status_code = 200
+        for bad_answer in ({}, {"confidence": 1.5}, {"choice": "bullish_gold"},
+                           {"probabilities": {"up": 2, "flat": 0, "down": 0}}):
+            answers = MockJudge().ask({}, QUESTIONS_V2)
+            if bad_answer:
+                answers["fwd_5d_direction"].update(bad_answer)
+            else:
+                answers = {}
+            post.return_value.json.return_value = {"answers": answers}
+            with self.assertRaises(ValueError):
+                JevJudge("test", None).ask({}, QUESTIONS_V2)
+
+    @patch("jev_gold.judge.requests.post")
+    def test_no_retry_or_response_body_on_auth_error(self, post):
+        post.return_value.status_code = 401
+        post.return_value.text = "sensitive"
+        with self.assertRaisesRegex(RuntimeError, "^Jev HTTP 401$"):
+            JevJudge("test", None).evaluate({})
+        post.assert_called_once()
+
+    @patch("jev_gold.judge.requests.post", side_effect=requests.ReadTimeout("sensitive"))
+    def test_read_timeout_does_not_repeat_a_billable_call(self, post):
+        with self.assertRaisesRegex(RuntimeError, "^Jev request failed .ReadTimeout.$"):
+            JevJudge("test", None).evaluate({})
+        post.assert_called_once()
 
 
 class MockJudgeTests(unittest.TestCase):

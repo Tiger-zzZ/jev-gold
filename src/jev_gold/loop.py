@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,8 +38,12 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
 
 
 def run_once(cfg: Config) -> int:
+    with closing(db.connect(cfg.db_path)) as conn:
+        return _run_once(cfg, conn)
+
+
+def _run_once(cfg: Config, conn: sqlite3.Connection) -> int:
     ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    conn = db.connect(cfg.db_path)
 
     # 1) 取数：每路独立降级。冲突脉搏（文件源）是关键数据，失败即熔断本拍；
     #    头条（DOC API，限流敏感）失败仅降级。
@@ -64,17 +70,21 @@ def run_once(cfg: Config) -> int:
     state = build_state(pulse, headlines, macro, gold)
     snapshot_id = db.insert_snapshot(conn, ts, state)
 
+    if not data_ok or gold.get("last") is None:
+        reason = "Missing GDELT pulse" if not data_ok else "Missing gold price"
+        db.insert_decision(conn, ts, snapshot_id, "skipped", {}, None, None, None, None, HOLD, reason)
+        print(f"[{ts}] hold: {reason}", flush=True)
+        return 0
+
     judge = make_judge(
         cfg.judge_backend,
         api_key=cfg.jev_api_key,
         base_url=cfg.jev_base_url,
         model=cfg.jev_model,
-    ) if cfg.judge_backend == "jev" else make_judge("mock")
+    )
 
     result = judge.evaluate(state)
     action, reason = decide(result)
-    if not data_ok:
-        action, reason = HOLD, "数据缺失（GDELT 失败），本拍不动仓"
 
     db.insert_decision(
         conn, ts, snapshot_id, judge.name, result.raw,

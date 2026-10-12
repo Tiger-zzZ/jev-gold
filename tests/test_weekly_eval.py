@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
+from jev_gold import checkpoint
 from jev_gold.config import Config
 from jev_gold.weekly_eval import (
     N_COMPARISONS,
@@ -83,6 +84,38 @@ class SliceTests(unittest.TestCase):
 
 
 class RunSmokeTests(unittest.TestCase):
+    def test_resume_preserves_successes_after_a_gap_and_rejects_other_runs(self):
+        cfg = Config(None, None, None, "test", ":memory:", "mock")
+        days = [date(2022, 2, 16), date(2022, 2, 23)]
+        closes = pd.Series(range(100, 160), index=pd.date_range("2022-01-03", periods=60, freq="B"))
+        later = {"date": days[1].isoformat(), "judge_ok": True, "run": checkpoint.run_info(cfg)}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "weekly_eval.json"
+            path.write_text(json.dumps([later]))
+            with patch("jev_gold.weekly_eval.wednesdays", return_value=days), \
+                 patch("jev_gold.weekly_eval._gold_history", return_value=("GLD", closes)), \
+                 patch("jev_gold.weekly_eval.gdelt.conflict_pulse_for_date", return_value={}), \
+                 patch("jev_gold.weekly_eval.time.sleep"):
+                run(cfg, Path(td), resume=True)
+            rows = json.loads(path.read_text())
+            self.assertEqual([r["date"] for r in rows], [d.isoformat() for d in days])
+            self.assertEqual(rows[1], later)
+            real = Config(None, "test", None, "test", ":memory:", "jev")
+            with self.assertRaisesRegex(ValueError, "Incompatible checkpoint"):
+                run(real, Path(td), resume=True)
+            path.write_text('[{"date": "2022-02-23", "jev_ok": true}]')
+            with self.assertRaisesRegex(ValueError, "Incompatible checkpoint"):
+                run(cfg, Path(td), resume=True)
+
+    def test_failed_checkpoint_write_leaves_existing_file_intact(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "weekly_eval.json"
+            path.write_text("[]")
+            with self.assertRaises(ValueError):
+                checkpoint.save(path, {"day": {"date": "2022-02-23", "bad": float("nan")}})
+            self.assertEqual(path.read_text(), "[]")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_mock_end_to_end(self):
         idx = pd.date_range("2022-01-03", periods=60, freq="B")
         closes = pd.Series([100.0 + i for i in range(60)], index=idx)
@@ -105,7 +138,7 @@ class RunSmokeTests(unittest.TestCase):
         fetch.assert_called_once_with(date(2022, 2, 22))
         self.assertEqual(len(rows), 1)
         row = rows[0]
-        self.assertTrue(row["jev_ok"])
+        self.assertTrue(row["judge_ok"])
         self.assertIn(row["pred_5d"], {"up", "down", "flat"})
         self.assertEqual(row["label_5d"], "up")  # 合成价格单调上涨
         self.assertIsNotNone(row["hit_5d"])

@@ -55,7 +55,7 @@ def main() -> int:
 
     for r in rows:
         direction = r.get("direction")
-        if not r.get("jev_ok") or direction not in COLORS:
+        if not r.get("judge_ok", r.get("jev_ok")) or direction not in COLORS:
             continue
         day = pd.Timestamp(r["date"])
         price = float(closes.asof(day))

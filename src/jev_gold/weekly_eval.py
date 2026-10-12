@@ -12,7 +12,6 @@ v2 的做法：
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from datetime import date, timedelta
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .backtest import _fwd_return, _gold_history, _price_at
+from . import checkpoint
 from .config import Config
 from .ingest import fred, gdelt
 from .judge import QUESTIONS_V2, make_judge
@@ -117,16 +117,11 @@ def _build_state(day: date, closes, pos: int, macro: dict[str, float | None]) ->
     }
 
 
-def _load_existing(path: Path) -> dict[str, dict[str, Any]]:
-    if not path.exists():
-        return {}
-    return {r["date"]: r for r in json.loads(path.read_text()) if r.get("jev_ok")}
-
-
 def run(cfg: Config, out_dir: Path, resume: bool) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "weekly_eval.json"
-    existing = _load_existing(json_path) if resume else {}
+    info = checkpoint.run_info(cfg)
+    existing = checkpoint.load(json_path, "date", info) if resume else {}
 
     _, closes = _gold_history()
     judge = make_judge(
@@ -134,7 +129,7 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
         api_key=cfg.jev_api_key,
         base_url=cfg.jev_base_url,
         model=cfg.jev_model,
-    ) if cfg.judge_backend == "jev" else make_judge("mock")
+    )
 
     days = wednesdays()
     rows: list[dict[str, Any]] = []
@@ -169,18 +164,19 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
 
         try:
             answers = judge.ask(state, QUESTIONS_V2)
-            jev_ok = True
+            judge_ok = True
         except Exception as exc:
             print(f"[{key}] Jev 失败：{exc}", file=sys.stderr, flush=True)
-            answers, jev_ok = {}, False
+            answers, judge_ok = {}, False
 
         d1 = answers.get("fwd_1d_direction", {})
         d5 = answers.get("fwd_5d_direction", {})
         risk = answers.get("geopolitical_risk", {})
         score = risk.get("score")
         row = {
+            "run": info,
             "date": key,
-            "jev_ok": jev_ok,
+            "judge_ok": judge_ok,
             "ret_1d": state["recent_gld_returns_pct"]["1d"],
             "ret_5d": state["recent_gld_returns_pct"]["5d"],
             "ret_20d": state["recent_gld_returns_pct"]["20d"],
@@ -202,10 +198,12 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
             "hit_5d": _hit(d5.get("choice"), _label(fwd_5d)),
         }
         rows.append(row)
-        print(f"[{i + 1}/{len(days)}] {key} jev={'ok' if jev_ok else 'FAIL'} "
+        print(f"[{i + 1}/{len(days)}] {key} jev={'ok' if judge_ok else 'FAIL'} "
               f"pred5d={row['pred_5d']}({row['conf_5d']}) label5d={row['label_5d']}", flush=True)
-        json_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+        existing[row["date"]] = row
+        checkpoint.save(json_path, existing)
 
+    checkpoint.save(json_path, existing)
     md_path = out_dir / "weekly_eval.md"
     _write_md(md_path, rows, judge.name)
     print(f"wrote {json_path}\nwrote {md_path}", flush=True)
@@ -232,7 +230,7 @@ def _rate(rows: list[dict[str, Any]], key: str) -> tuple[int, int]:
 
 
 def _write_md(path: Path, rows: list[dict[str, Any]], judge: str) -> None:
-    ok_rows = [r for r in rows if r.get("jev_ok")]
+    ok_rows = [r for r in rows if r.get("judge_ok")]
     shares = sorted(r["pulse_conflict_share"] for r in ok_rows if r.get("pulse_conflict_share") is not None)
     median_conflict = shares[len(shares) // 2] if shares else 0.0
 
@@ -277,7 +275,7 @@ def _write_md(path: Path, rows: list[dict[str, Any]], judge: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Jev weekly direction-prediction eval (v2)")
     parser.add_argument("--out", default="reports", help="output directory")
-    parser.add_argument("--resume", action="store_true", help="reuse jev_ok rows")
+    parser.add_argument("--resume", action="store_true", help="reuse judge_ok rows")
     args = parser.parse_args()
     _load_dotenv()
     cfg = Config.from_env()

@@ -6,7 +6,7 @@ Jev 决策契约 v1（冻结于 2026-09-20，改动需评审）：
 - fed_repricing:     Noul，近期新闻是否实质改变美联储政策预期
 
 MockJudge：确定性伪随机（state 哈希做种子），供管线联调；
-JevJudge：  真实 HTTP 调用，端点契约待 Phase 0 拿到 key 后核对（见 TODO）。
+JevJudge：  真实 HTTP 调用，校验响应后再交给门控和评分。
 """
 from __future__ import annotations
 
@@ -101,6 +101,8 @@ class JudgeResult:
 class Judge(Protocol):
     name: str
 
+    def ask(self, state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any]: ...
+
     def evaluate(self, state: dict[str, Any]) -> JudgeResult: ...
 
 
@@ -186,6 +188,32 @@ def _to_api_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[st
     return out
 
 
+def _validate_answers(answers: Any, questions: dict[str, dict[str, Any]]) -> None:
+    def in_range(value: Any, high: int = 1) -> bool:
+        return type(value) in (float, int) and 0 <= value <= high
+
+    for name, question in questions.items():
+        answer = answers.get(name) if isinstance(answers, dict) else None
+        if not isinstance(answer, dict):
+            raise ValueError(f"Missing Jev answer for {name}")
+        if question["type"] == "choice":
+            probs = answer.get("probabilities")
+            options = question["criteria"]
+            if (answer.get("choice") not in options
+                    or not in_range(answer.get("confidence"))
+                    or not isinstance(probs, dict) or probs.keys() != options.keys()
+                    or not all(in_range(p) for p in probs.values())
+                    or abs(sum(probs.values()) - 1) > 0.001):
+                raise ValueError(f"Invalid Jev choice for {name}")
+        elif question["type"] == "score":
+            if not in_range(answer.get("score"), len(question["legend"]) - 1):
+                raise ValueError(f"Invalid Jev score for {name}")
+            if not in_range(answer.get("confidence")):
+                raise ValueError(f"Invalid Jev confidence for {name}")
+        elif not in_range(answer.get("noul", answer.get("probability"))):
+            raise ValueError(f"Invalid Jev probability for {name}")
+
+
 class JevJudge:
     """真实 Jev 调用：Vercel AI Gateway TypeSafe 兼容端点。
 
@@ -204,36 +232,48 @@ class JevJudge:
         self.base_url = (base_url or "https://ai-gateway.vercel.sh").rstrip("/")
         self.model = model
 
-    def ask(self, state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any]:
-        """通用版：任意问题集 → 原始 answers 字典（v2 评测用）。"""
+    def _request(self, state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any]:
         url = f"{self.base_url}/typesafe/v1/systemone"
         body = {
             "model": self.model,
             "state": state,
             "questions": _to_api_questions(questions),
         }
-        last_exc: Exception | None = None
+        # Retry only before a connection was made or after explicit rate limiting.
+        # A read timeout may follow a completed, billable call.
         for attempt in range(3):
             try:
                 resp = requests.post(
                     url,
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    headers={"Authorization": f"Bearer {self.api_key}"},
                     json=body,
                     timeout=30,
+                    allow_redirects=False,
                 )
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"Jev HTTP {resp.status_code}: {resp.text[:800]}")
-                return resp.json()["answers"]
-            except (requests.RequestException, RuntimeError) as exc:
-                last_exc = exc
-                time.sleep(1.5 * (attempt + 1))
-        raise RuntimeError(f"Jev call failed after retries: {last_exc}") from last_exc
+            except requests.ConnectTimeout:
+                if attempt == 2:
+                    raise RuntimeError("Jev connection timed out") from None
+            except requests.RequestException as exc:
+                raise RuntimeError(f"Jev request failed ({type(exc).__name__})") from None
+            else:
+                if resp.status_code != 429 or attempt == 2:
+                    break
+            time.sleep(1.5 * (attempt + 1))
+
+        if not 200 <= resp.status_code < 300:
+            raise RuntimeError(f"Jev HTTP {resp.status_code}")
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise ValueError("Invalid Jev JSON response") from None
+        _validate_answers(payload.get("answers") if isinstance(payload, dict) else None, questions)
+        return payload
+
+    def ask(self, state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        return self._request(state, questions)["answers"]
 
     def evaluate(self, state: dict[str, Any]) -> JudgeResult:
-        return self._parse({"answers": self.ask(state, QUESTIONS)})
+        return self._parse(self._request(state, QUESTIONS))
 
     @staticmethod
     def _parse(payload: dict[str, Any]) -> JudgeResult:
