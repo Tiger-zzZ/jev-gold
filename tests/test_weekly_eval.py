@@ -19,6 +19,7 @@ from jev_gold.weekly_eval import (
     _slice_mask,
     baseline_always_up,
     baseline_momentum_5d,
+    matched_counts,
     run,
     wednesdays,
     wilson,
@@ -60,6 +61,14 @@ class BaselineTests(unittest.TestCase):
         self.assertIsNone(baseline_momentum_5d({"ret_5d": None}))
 
 
+    def test_missing_momentum_excludes_that_row_from_both_counts(self):
+        rows = [
+            {"pred_5d": "down", "label_5d": "down", "ret_5d": None},
+            {"pred_5d": "up", "label_5d": "down", "ret_5d": -1.2},
+        ]
+        self.assertEqual(matched_counts(rows, "5d", "momentum_5d"), (0, 1, 1))
+
+
 class WilsonTests(unittest.TestCase):
     def test_known_value(self):
         lo, hi = wilson(5, 10)
@@ -81,6 +90,8 @@ class SliceTests(unittest.TestCase):
         self.assertEqual(len(_slice_mask("risk_ge_2", rows, 0.15)), 1)
         self.assertEqual(len(_slice_mask("real_yield_rising", rows, 0.15)), 1)
         self.assertEqual(len(_slice_mask("all", rows, 0.15)), 2)
+        rows[1]["conf_1d"] = 0.8
+        self.assertEqual(_slice_mask("conf_ge_0.6", rows, 0.15, "1d"), [rows[1]])
 
 
 class RunSmokeTests(unittest.TestCase):
@@ -142,7 +153,7 @@ class RunSmokeTests(unittest.TestCase):
         self.assertIn(row["pred_5d"], {"up", "down", "flat"})
         self.assertEqual(row["label_5d"], "up")  # 合成价格单调上涨
         self.assertIsNotNone(row["hit_5d"])
-        self.assertIn(f"共 {N_COMPARISONS} 组", md)
+        self.assertIn(f"{N_COMPARISONS} rows", md)
 
 
 if __name__ == "__main__":

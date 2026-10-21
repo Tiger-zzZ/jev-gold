@@ -117,7 +117,7 @@ class WriteMdTests(unittest.TestCase):
             _write_md(path, rows, "mock")
             text = path.read_text()
         self.assertIn("1/1 = 100%", text)
-        self.assertIn("开仓次数: 0", text)
+        self.assertIn("Long signals: 0", text)
         self.assertIn("| 0.40–0.60 | 1 | 1 |", text)
         self.assertIn("| 0.80–1.00 | 0 | 0 |", text)
 

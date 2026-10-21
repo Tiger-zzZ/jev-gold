@@ -279,15 +279,14 @@ def _write_md(path: Path, rows: list[dict[str, Any]], judge: str) -> None:
         "# Jev gold event-window study",
         "",
         f"- judge: `{judge}`",
-        f"- windows: {len(rows)}（Jev 成功 {len(ok)}）",
-        f"- directional 1d hit-rate（排除 neutral_call / 跳过）: "
+        f"- Successful judgments: {len(ok)}/{len(rows)}",
+        f"- Directional hits at one session: "
         f"{n1}/{len(hits1)}" + (f" = {n1/len(hits1):.0%}" if hits1 else ""),
-        f"- directional 5d hit-rate（排除 neutral_call / 跳过）: "
+        f"- Directional hits at five sessions: "
         f"{n5}/{len(hits5)}" + (f" = {n5/len(hits5):.0%}" if hits5 else ""),
-        f"- 开仓次数: {sum(1 for r in ok if r.get('gate') != 'hold')}",
+        f"- Long signals: {sum(1 for r in ok if r.get('gate') == 'long')}",
         "",
-        "不是交易绩效。标签是随后金价；Jev 只看到事件日 state。"
-        "v1 门控阈值 0.8。样本仍小，分桶只作观察。",
+        "These judgments describe news direction. The hit counts exclude neutral calls and missing outcomes.",
         "",
         "## Confidence buckets (1d directional)",
         "",

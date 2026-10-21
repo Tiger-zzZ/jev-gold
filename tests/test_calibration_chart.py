@@ -39,9 +39,11 @@ class BucketTests(unittest.TestCase):
     def test_ignores_rows_without_five_day_label(self):
         rows = [row("up", "up", {"up": 0.9, "down": 0.05, "flat": 0.05}) for _ in range(MIN_N)]
         rows.append({"date": "2026-09-16", "pred_5d": "down", "label_5d": None,
-                     "probs_5d": {"up": 0.1, "down": 0.8, "flat": 0.1}})
+                     "probs_5d": {"up": 0.9, "down": 0.05, "flat": 0.05}})
+        rows.append({**rows[0], "judge_ok": False, "probs_5d": None})
         series = bucket_series(rows, "up")
-        self.assertEqual(series[0][1], MIN_N)  # 没标签的那行没算进去
+        self.assertEqual(series[0][1], MIN_N)
+        self.assertEqual(hit_rates(rows, "5d")[0][2], MIN_N)  # 没标签的那行没算进去
 
 
 class BaseRateTests(unittest.TestCase):

@@ -9,14 +9,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .weekly_eval import BASELINES, _label, wilson
+from .weekly_eval import CLASSES, hit_rates, scored_rows, wilson
 
-CLASSES = ("up", "down", "flat")
 NAMES = {"up": "涨", "down": "跌", "flat": "横盘"}
 COLORS = {"up": "#1a9850", "down": "#d73027", "flat": "#7a7a7a"}
 EDGES = [0.0, 0.2, 0.4, 0.6, 0.8, 1.01]
 MIN_N = 10  # 少于这个数不画点，避免两三个样本撑出一个假趋势
-FORECASTERS = ["Jev", "always_up", "always_flat", "always_down", "momentum_5d", "momentum_20d"]
 
 
 def bucket_series(rows: list[dict[str, Any]], cls: str) -> list[tuple[float, int, float, float, float]]:
@@ -24,6 +22,7 @@ def bucket_series(rows: list[dict[str, Any]], cls: str) -> list[tuple[float, int
 
     返回 [(平均报的概率, n, 实际频率, Wilson 下界, Wilson 上界), ...]，样本不足的桶丢掉。
     """
+    rows = [r for r in scored_rows(rows, "5d") if r.get("probs_5d")]
     out = []
     for lo_edge, hi_edge in zip(EDGES, EDGES[1:]):
         sel = [r for r in rows if lo_edge <= r["probs_5d"].get(cls, -1.0) < hi_edge]
@@ -41,27 +40,6 @@ def base_rate(rows: list[dict[str, Any]], cls: str, horizon: str) -> float:
     return sum(1 for x in labels if x == cls) / len(labels)
 
 
-def hit_rates(rows: list[dict[str, Any]], horizon: str) -> list[tuple[str, int, int, tuple[float, float] | None]]:
-    """返回 [(预测者, 命中数, 标注样本数, Wilson 区间), ...]，按 FORECASTERS 的顺序，第一项是 Jev。"""
-    labeled = [r for r in rows if r.get(f"label_{horizon}")]
-    n = len(labeled)
-
-    def hits(predict) -> int:
-        return sum(1 for r in labeled if predict(r) == r[f"label_{horizon}"])
-
-    out = []
-    for name in FORECASTERS:
-        if name == "Jev":
-            k = hits(lambda r: r[f"pred_{horizon}"])
-            out.append((name, k, n, wilson(k, n)))
-        elif name in BASELINES:
-            out.append((name, hits(BASELINES[name]), n, None))
-        else:  # always_<sign>：永远报同一个方向
-            sign = name.split("_", 1)[1]
-            out.append((name, hits(lambda r, s=sign: s), n, None))
-    return out
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="plot V2 calibration + hit-rate comparison")
     parser.add_argument("--report", default="reports/weekly_eval.json")
@@ -77,7 +55,7 @@ def main() -> int:
     plt.rcParams["axes.unicode_minus"] = False
 
     rows = json.loads(Path(args.report).read_text())
-    rows_5d = [r for r in rows if r.get("label_5d")]  # 校准图按 5 日标签算，命中率对比各自取各自的可标注样本
+    rows_5d = scored_rows(rows, "5d")
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2), gridspec_kw={"width_ratios": [1.15, 1]})
 
     # 左：校准曲线。对角线是"说多少就是多少"，Jev 的三条线应该贴着它才对。

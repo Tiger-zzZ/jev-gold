@@ -1,14 +1,4 @@
-"""v2 周频方向预测评测：问题和标签严格对齐，和傻瓜基线对比。
-
-v1 事件研究的教训：问"新闻流方向"却拿金价当标签，题不对版，n=9 也撑不起结论。
-v2 的做法：
-- 每周三取样（2022-01 ~ 2026-09，约 240 窗）
-- 直接问"未来 1/5 个交易日 GLD 涨超 1% / 跌超 1% / 横盘"（与标签同一口径）
-- 对照基线：永远看多、5 日动量、20 日动量
-- 报 Wilson 95% 置信区间；环境切分全部预先登记，多重比较数量如实披露
-
-用法：JEV_GOLD_JUDGE=jev python -m jev_gold.weekly_eval --resume
-"""
+"""Weekly direction forecasts and descriptive comparisons for GLD."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +6,7 @@ import sys
 import time
 from datetime import date, timedelta
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from .backtest import _fwd_return, _gold_history, _price_at
@@ -31,9 +22,10 @@ END = date(2026, 9, 16)        # 最后一个有完整 1d 标签的周三
 FLAT_BAND_PCT = 1.0
 DOWNLOAD_POLITE_S = 0.5
 
-# 预先登记的全部比较（多重比较披露）：2 个 horizon × (整体 + 4 种切分) = 10 组
+# Each slice is a descriptive view, not a separate significance test.
 SLICES = ("all", "conf_ge_0.6", "high_conflict", "risk_ge_2", "real_yield_rising")
 N_COMPARISONS = 2 * len(SLICES)
+CLASSES = ("up", "down", "flat")
 
 
 def wednesdays(start: date = START, end: date = END) -> list[date]:
@@ -66,15 +58,17 @@ def baseline_always_up(_row: dict[str, Any]) -> str:
 
 
 def baseline_momentum_5d(row: dict[str, Any]) -> str | None:
-    return _label(row.get("ret_5d"))
+    return row.get("momentum_5d", _label(row.get("ret_5d")))
 
 
 def baseline_momentum_20d(row: dict[str, Any]) -> str | None:
-    return _label(row.get("ret_20d"))
+    return row.get("momentum_20d", _label(row.get("ret_20d")))
 
 
 BASELINES = {
     "always_up": baseline_always_up,
+    "always_flat": lambda row: "flat",
+    "always_down": lambda row: "down",
     "momentum_5d": baseline_momentum_5d,
     "momentum_20d": baseline_momentum_20d,
 }
@@ -210,64 +204,119 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
     return 0
 
 
-def _slice_mask(name: str, rows: list[dict[str, Any]], median_conflict: float) -> list[dict[str, Any]]:
+def scored_rows(rows: list[dict[str, Any]], horizon: str) -> list[dict[str, Any]]:
+    return [
+        r for r in rows if r.get("judge_ok", r.get("jev_ok", True))
+        and r.get(f"pred_{horizon}") in CLASSES and r.get(f"label_{horizon}") in CLASSES
+    ]
+
+
+def _slice_mask(
+    name: str, rows: list[dict[str, Any]], median_conflict: float, horizon: str = "5d"
+) -> list[dict[str, Any]]:
     if name == "all":
         return rows
     if name == "conf_ge_0.6":
-        return [r for r in rows if (r.get("conf_5d") or 0) >= 0.6]
+        return [r for r in rows if (r.get(f"conf_{horizon}") or 0) >= 0.6]
     if name == "high_conflict":
-        return [r for r in rows if (r.get("pulse_conflict_share") or 0) >= median_conflict]
+        # The public scoring records retain only the derived slice flags.
+        return [r for r in rows if r.get(name, r.get("pulse_conflict_share") is not None
+                                         and r["pulse_conflict_share"] >= median_conflict)]
     if name == "risk_ge_2":
         return [r for r in rows if (r.get("risk") or 0) >= 2]
     if name == "real_yield_rising":
-        return [r for r in rows if (r.get("macro_real_yield_10y_chg_20d") or 0) > 0]
+        return [r for r in rows if r.get(name, (r.get("macro_real_yield_10y_chg_20d") or 0) > 0)]
     raise ValueError(name)
 
 
-def _rate(rows: list[dict[str, Any]], key: str) -> tuple[int, int]:
-    ok = [r for r in rows if r.get(key) is not None]
-    return sum(1 for r in ok if r[key]), len(ok)
+def matched_counts(rows: list[dict[str, Any]], horizon: str, name: str) -> tuple[int, int, int]:
+    """Model hits, baseline hits and count on windows where both can predict."""
+    model_hits = baseline_hits = n = 0
+    for row in rows:
+        prediction = BASELINES[name](row)
+        if prediction is None:
+            continue
+        label = row[f"label_{horizon}"]
+        model_hits += row[f"pred_{horizon}"] == label
+        baseline_hits += prediction == label
+        n += 1
+    return model_hits, baseline_hits, n
+
+
+def _model_rate(labeled: list[dict[str, Any]], horizon: str) -> tuple[int, int, tuple[float, float] | None]:
+    k = sum(r[f"pred_{horizon}"] == r[f"label_{horizon}"] for r in labeled)
+    return k, len(labeled), wilson(k, len(labeled))
+
+
+def hit_rates(rows: list[dict[str, Any]], horizon: str) -> list[tuple[str, int, int, tuple[float, float] | None]]:
+    labeled = scored_rows(rows, horizon)
+    out = [("Jev", *_model_rate(labeled, horizon))]
+    for name in BASELINES:
+        _, hits, n = matched_counts(labeled, horizon, name)
+        out.append((name, hits, n, None))
+    return out
+
+
+def _rate(hits: int, n: int) -> str:
+    return f"{hits}/{n} ({hits / n:.1%})" if n else "—"
 
 
 def _write_md(path: Path, rows: list[dict[str, Any]], judge: str) -> None:
-    ok_rows = [r for r in rows if r.get("judge_ok")]
-    shares = sorted(r["pulse_conflict_share"] for r in ok_rows if r.get("pulse_conflict_share") is not None)
-    median_conflict = shares[len(shares) // 2] if shares else 0.0
-
+    ok = [r for r in rows if r.get("judge_ok", r.get("jev_ok", True))]
+    shares = [r["pulse_conflict_share"] for r in ok if r.get("pulse_conflict_share") is not None]
+    cutoff = median(shares) if shares else 0.0
+    name = "Jev" if judge == "jev" else judge
     lines = [
-        "# Jev 周频方向预测评测（v2）",
+        "# Weekly GLD forecasts",
         "",
-        f"- judge: `{judge}`；窗口: {len(rows)}（Jev 成功 {len(ok_rows)}）",
-        f"- 标签口径：未来 1/5 个交易日 GLD 收益，±{FLAT_BAND_PCT}% 以内为 flat",
-        f"- 多重比较披露：共 {N_COMPARISONS} 组（2 个 horizon × {len(SLICES)} 种切分），切分预先登记",
+        f"{name} returned {len(ok)} successful forecasts across {len(rows)} saved windows. "
+        f"Returns within ±{FLAT_BAND_PCT:g}% count as flat.",
         "",
-        "## 5d 方向命中率 vs 基线",
+        f"The {N_COMPARISONS} rows cover two horizons and five overlapping groups. "
+        "Confidence refers to the forecast at that horizon. High conflict means at or above "
+        "the median conflict share across all successful forecasts.",
         "",
-        "| 切分 | n | Jev | Wilson 95% | always_up | momentum_5d | momentum_20d |",
-        "|---|---|---|---|---|---|---|",
+        "Momentum columns use only windows with sufficient history. "
+        "The value in brackets is the model's score on those same windows.",
+        "",
     ]
-    for slice_name in SLICES:
-        sub = _slice_mask(slice_name, ok_rows, median_conflict)
-        k, n = _rate(sub, "hit_5d")
-        ci = wilson(k, n)
-        cells = []
-        for bn, bf in BASELINES.items():
-            bk = sum(1 for r in sub if r.get("label_5d") and bf(r) == r["label_5d"])
-            bn_ = sum(1 for r in sub if r.get("label_5d"))
-            cells.append(f"{bk}/{bn_} ({bk / bn_:.0%})" if bn_ else "–")
-        lines.append(
-            f"| {slice_name} | {n} | {k}/{n}" + (f" ({k / n:.0%})" if n else "")
-            + f" | {f'{ci[0]:.0%}–{ci[1]:.0%}' if ci else '–'} | " + " | ".join(cells) + " |"
-        )
-    k1, n1 = _rate(ok_rows, "hit_1d")
-    ci1 = wilson(k1, n1)
+    for horizon in ("1d", "5d"):
+        scored = scored_rows(ok, horizon)
+        lines += [
+            f"## {horizon} direction",
+            "",
+            f"| Group | {name} | Wilson 95% | Always up | Always flat | Always down | 5d momentum | 20d momentum |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for group in SLICES:
+            sub = _slice_mask(group, scored, cutoff, horizon)
+            hits, n, ci = _model_rate(sub, horizon)
+            cells = [group, _rate(hits, n), f"{ci[0]:.1%}–{ci[1]:.1%}" if ci else "—"]
+            for baseline in BASELINES:
+                model_hits, baseline_hits, paired = matched_counts(sub, horizon, baseline)
+                cell = _rate(baseline_hits, paired)
+                if paired and baseline.startswith("momentum"):
+                    cell += f" [{model_hits}/{paired}]"
+                cells.append(cell)
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    lines += [
+        "## Five-session confidence",
+        "",
+        "Confidence is the model's separate confidence score for its chosen direction.",
+        "",
+        "| Confidence | Hits |",
+        "|---|---|",
+    ]
+    for low, high, label in ((0, 0.4, "Below 40%"), (0.4, 0.6, "40% to <60%"), (0.6, 1.01, "60% and above")):
+        bucket = [r for r in scored_rows(ok, "5d") if low <= r["conf_5d"] < high]
+        hits, n, _ = _model_rate(bucket, "5d")
+        lines.append(f"| {label} | {_rate(hits, n)} |")
     lines += [
         "",
-        f"## 1d 方向命中率（整体）: {k1}/{n1}"
-        + (f" ({k1 / n1:.0%})" if n1 else "")
-        + (f"，Wilson 95% = {ci1[0]:.0%}–{ci1[1]:.0%}" if ci1 else ""),
-        "",
-        "注意：相邻周窗口的标签有重叠，有效样本量低于窗口数；以上数字是观察不是绩效。",
+        "Wilson intervals describe individual hit rates under independent sampling. "
+        "Weeks can be dependent and five-session returns can overlap around market holidays. "
+        "These intervals do not test differences between forecasters.",
     ]
     path.write_text("\n".join(lines) + "\n")
 
