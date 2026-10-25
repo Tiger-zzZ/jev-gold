@@ -1,7 +1,4 @@
-"""V2 周频实验的两张图：概率校准曲线 + 命中率对比。
-
-读 reports/weekly_eval.json（先跑 `python -m jev_gold.weekly_eval` 生成），写 docs/calibration_chart.png。
-"""
+"""Plot reliability and directional accuracy from saved weekly scoring rows."""
 from __future__ import annotations
 
 import argparse
@@ -11,8 +8,8 @@ from typing import Any
 
 from .weekly_eval import CLASSES, hit_rates, scored_rows, wilson
 
-NAMES = {"up": "涨", "down": "跌", "flat": "横盘"}
-COLORS = {"up": "#1a9850", "down": "#d73027", "flat": "#7a7a7a"}
+NAMES = {"up": "Up", "down": "Down", "flat": "Flat"}
+COLORS = {"up": "#08776D", "down": "#BD5129", "flat": "#5D6E89"}
 EDGES = [0.0, 0.2, 0.4, 0.6, 0.8, 1.01]
 MIN_N = 10  # 少于这个数不画点，避免两三个样本撑出一个假趋势
 
@@ -41,8 +38,8 @@ def base_rate(rows: list[dict[str, Any]], cls: str, horizon: str) -> float:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="plot V2 calibration + hit-rate comparison")
-    parser.add_argument("--report", default="reports/weekly_eval.json")
+    parser = argparse.ArgumentParser(description="Plot five-session calibration and directional accuracy")
+    parser.add_argument("--report", default="docs/study/weekly_eval.json")
     parser.add_argument("--out", default="docs/calibration_chart.png")
     args = parser.parse_args()
 
@@ -50,71 +47,78 @@ def main() -> int:
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-
-    plt.rcParams["font.sans-serif"] = ["PingFang SC", "Hiragino Sans GB", "Arial Unicode MS", "sans-serif"]
-    plt.rcParams["axes.unicode_minus"] = False
+    from matplotlib.ticker import PercentFormatter
 
     rows = json.loads(Path(args.report).read_text())
-    rows_5d = scored_rows(rows, "5d")
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.2), gridspec_kw={"width_ratios": [1.15, 1]})
+    five = scored_rows(rows, "5d")
+    if not five:
+        parser.error("No labeled five-session predictions to plot.")
+    model = rows[0].get("run", {}).get("judge", "jev" if args.report == "docs/study/weekly_eval.json" else "Model")
+    model = "Jev" if model == "jev" else model
+    fig = plt.figure(figsize=(12, 7.6))
+    grid = fig.add_gridspec(2, 6, left=0.09, right=0.97, top=0.84, bottom=0.095,
+                            wspace=0.85, hspace=0.63)
+    fig.text(0.035, 0.945, f"Weekly GLD forecasts   /   {model}", size=17, weight="bold", color="#182941")
+    fig.text(0.035, 0.9, f"Five-session calibration   •   {len(five)} labeled forecasts   •   "
+             "Diagonal = perfect calibration   •   Dotted line = class frequency", color="#526079", size=10)
 
-    # 左：校准曲线。对角线是"说多少就是多少"，Jev 的三条线应该贴着它才对。
-    ax1.plot([0, 1], [0, 1], ls="--", lw=1, color="#999999", zorder=1)
-    ax1.annotate("说多少就是多少", (0.62, 0.66), fontsize=9, color="#888888", rotation=34)
-    for cls in CLASSES:
-        series = bucket_series(rows_5d, cls)
-        if not series:
-            continue
-        xs = [p[0] for p in series]
-        ys_ = [p[2] for p in series]
-        err = [[p[2] - p[3] for p in series], [p[4] - p[2] for p in series]]
-        ax1.errorbar(xs, ys_, yerr=err, color=COLORS[cls], lw=1.6, marker="o", ms=5,
-                     capsize=3, elinewidth=0.9, label=f"P({NAMES[cls]})")
-        br = base_rate(rows_5d, cls, "5d")
-        ax1.axhline(br, color=COLORS[cls], ls=":", lw=1, alpha=0.45)
-        for x, y, n in [(p[0], p[2], p[1]) for p in series]:
-            ax1.annotate(f"n={n}", (x, y), textcoords="offset points", xytext=(0, -14),
-                         ha="center", fontsize=7, color=COLORS[cls])
-    ax1.set_xlim(0, 1)
-    ax1.set_ylim(0, 1)
-    ax1.set_xlabel("Jev 报的概率")
-    ax1.set_ylabel("实际发生的频率")
-    ax1.set_title("它报的概率 vs 实际结果", fontsize=11)
-    ax1.legend(loc="upper left", frameon=False, fontsize=9)
-    ax1.text(0.02, 0.02, "虚线 = 基准率（无信息时的水平）", fontsize=8, color="#999999", transform=ax1.transAxes)
-    ax1.spines[["top", "right"]].set_visible(False)
-    ax1.grid(alpha=0.2)
+    for i, cls in enumerate(CLASSES):
+        ax = fig.add_subplot(grid[0, i * 2:i * 2 + 2])
+        color = COLORS[cls]
+        series = bucket_series(five, cls)
+        ax.plot([0, 1], [0, 1], ls="--", lw=1, color="#94A0B2")
+        br = base_rate(five, cls, "5d")
+        ax.axhline(br, color=color, ls=":", lw=1.2)
+        ax.set_title(f"{NAMES[cls]}   /   {br:.1%} of outcomes", color=color, loc="left", size=11, weight="bold")
+        if series:
+            xs, ns, ys, lower, upper = zip(*series)
+            err = [[y - lo for y, lo in zip(ys, lower)], [hi - y for y, hi in zip(ys, upper)]]
+            ax.errorbar(xs, ys, yerr=err, color=color, lw=1.7, marker="o", ms=5, capsize=3, elinewidth=1)
+            for x, n, hi in zip(xs, ns, upper):
+                ax.annotate(f"n={n}", (x, hi), xytext=(0, 6), textcoords="offset points",
+                            ha="center", fontsize=8, color=color,
+                            bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.5})
+        for axis in (ax.xaxis, ax.yaxis):
+            axis.set_major_formatter(PercentFormatter(1, decimals=0))
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_xlabel("Mean forecast probability", fontsize=9)
+        if i == 0:
+            ax.set_ylabel("Observed frequency", fontsize=9)
 
-    # 右：命中率 vs 基线，1 日和 5 日各一组。Jev 排最上面，一眼就能跟基线比。
-    names = [h[0] for h in hit_rates(rows, "5d")][::-1]
-    ys = list(range(len(names)))
-    for offset, horizon, color in ((-0.19, "1d", "#8fb8de"), (0.19, "5d", "#2b6cb0")):
-        rates = hit_rates(rows, horizon)[::-1]
-        ax2.barh([y + offset for y in ys], [r[1] / r[2] for r in rates], height=0.36,
-                 color=color, label=horizon)
-        for y, (_, k, n, ci) in zip(ys, rates):
-            rate = k / n
-            # 数值标签放在置信区间右端之外，免得压在区间线上
-            x = max(rate, ci[1] if ci else rate) + 0.012
-            ax2.text(x, y + offset, f"{rate:.0%}", va="center", fontsize=8, color="#444444")
+    bottom = grid[1, :].subgridspec(1, 2, wspace=0.32)
+    labels = [model, "Always up", "Always flat", "Always down", "5d momentum", "20d momentum"]
+    for i, horizon in enumerate(("1d", "5d")):
+        ax = fig.add_subplot(bottom[0, i])
+        rates = hit_rates(rows, horizon)
+        ax.set_title(f"{horizon} directional accuracy", loc="left", size=11, weight="bold", color="#182941")
+        for y, (_, hits, n, ci) in enumerate(rates):
+            if not n:
+                continue
+            rate = hits / n
+            ax.barh(y, rate, height=0.58, color="#2466B2" if y == 0 else "#B4C3D6")
             if ci:
-                ax2.plot([ci[0], ci[1]], [y + offset, y + offset], color="#1a202c", lw=1.2)
-    ax2.set_yticks(list(ys))
-    ax2.set_yticklabels(names, fontsize=9)
-    ax2.set_xlim(0, 0.85)
-    ax2.set_xlabel("命中率")
-    ax2.set_title("Jev vs 什么都不想的基线", fontsize=11)
-    ax2.axvline(base_rate(rows, "up", "5d"), color="#bbbbbb", lw=1, ls=":", zorder=0)
-    ax2.legend(loc="lower right", frameon=False, fontsize=9)
-    ax2.spines[["top", "right"]].set_visible(False)
-    ax2.grid(axis="x", alpha=0.2)
+                ax.plot(ci, [y, y], color="#182941", lw=1.2)
+            ax.text(1.0, y, f"{rate:.1%}   ({hits}/{n})", ha="right", va="center",
+                    transform=ax.get_yaxis_transform(), color="#24314B", fontsize=9)
+        ax.set_yticks(range(len(rates)), labels)
+        ax.invert_yaxis()
+        ax.set_xlim(0, 1.42)
+        ax.set_xticks([0, 0.25, 0.5, 0.75, 1])
+        ax.xaxis.set_major_formatter(PercentFormatter(1, decimals=0))
 
-    fig.suptitle("V2：244 个周频窗口（2022-01 ~ 2026-09），灰棒是 Jev 的 95% 置信区间", fontsize=12)
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    for ax in fig.axes:
+        ax.set_axisbelow(True)
+        ax.grid(axis="x", color="#E6EBF0", lw=0.7)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(length=0, labelsize=8.5, pad=6, colors="#44516A")
+    fig.text(0.035, 0.02, f"Whiskers show 95% Wilson intervals. Calibration bins with fewer than {MIN_N} "
+             "observations are omitted. Momentum requires a full lookback.", size=9, color="#526079")
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)
     print(f"wrote {out}")
     return 0
 
