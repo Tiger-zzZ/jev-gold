@@ -1,9 +1,11 @@
 """v2 周频评测：标签口径、基线、Wilson 区间、mock 全链路 smoke。不打真实 Jev。"""
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -117,6 +119,28 @@ class RunSmokeTests(unittest.TestCase):
             path.write_text('[{"date": "2022-02-23", "jev_ok": true}]')
             with self.assertRaisesRegex(ValueError, "Incompatible checkpoint"):
                 run(cfg, Path(td), resume=True)
+
+    @patch("jev_gold.judge.requests.post")
+    def test_forbidden_preserves_prior_success_and_stops(self, post):
+        cfg = Config(None, "test", None, "test", ":memory:", "jev")
+        post.return_value.status_code = 403
+        days = [date(2022, 2, 9), date(2022, 2, 16), date(2022, 2, 23)]
+        first = {"date": days[0].isoformat(), "judge_ok": True, "run": checkpoint.run_info(cfg)}
+        closes = pd.Series(range(100, 160), index=pd.date_range("2022-01-03", periods=60, freq="B"))
+        with tempfile.TemporaryDirectory() as td, \
+             patch("jev_gold.weekly_eval._gold_history", return_value=("GLD", closes)) as history, \
+             patch("jev_gold.weekly_eval.gdelt.conflict_pulse_for_date", return_value={}), \
+             patch("jev_gold.weekly_eval.time.sleep"), redirect_stderr(io.StringIO()) as stderr:
+            path = Path(td) / "weekly_eval.json"
+            path.write_text(json.dumps([first]))
+            with patch("jev_gold.weekly_eval.wednesdays", return_value=days):
+                self.assertEqual(run(cfg, Path(td), resume=True), 1)
+            self.assertIn("Jev HTTP 403", stderr.getvalue())
+            self.assertEqual(json.loads(path.read_text()), [first])
+            with patch("jev_gold.weekly_eval.wednesdays", return_value=days[:1]):
+                self.assertEqual(run(cfg, Path(td), resume=True), 0)
+            post.assert_called_once()
+            history.assert_called_once()
 
     def test_failed_checkpoint_write_leaves_existing_file_intact(self):
         with tempfile.TemporaryDirectory() as td:

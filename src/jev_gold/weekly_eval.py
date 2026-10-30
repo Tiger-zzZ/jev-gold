@@ -13,7 +13,7 @@ from .backtest import _fwd_return, _gold_history, _price_at
 from . import checkpoint
 from .config import Config
 from .ingest import fred, gdelt
-from .judge import QUESTIONS_V2, make_judge
+from .judge import QUESTIONS_V2, JevAccessError, make_judge
 from .loop import _load_dotenv
 from .state import _days_to_next_fomc
 
@@ -117,7 +117,7 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
     info = checkpoint.run_info(cfg)
     existing = checkpoint.load(json_path, "date", info) if resume else {}
 
-    _, closes = _gold_history()
+    closes = None
     judge = make_judge(
         cfg.judge_backend,
         api_key=cfg.jev_api_key,
@@ -132,6 +132,8 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
         if key in existing:
             rows.append(existing[key])
             continue
+        if closes is None:
+            _, closes = _gold_history()
         _, px_ts = _price_at(closes, day)
         if px_ts is None:
             print(f"[{key}] 无价格，跳过", flush=True)
@@ -159,6 +161,9 @@ def run(cfg: Config, out_dir: Path, resume: bool) -> int:
         try:
             answers = judge.ask(state, QUESTIONS_V2)
             judge_ok = True
+        except JevAccessError as exc:
+            print(exc, file=sys.stderr)
+            return 1
         except Exception as exc:
             print(f"[{key}] Jev 失败：{exc}", file=sys.stderr, flush=True)
             answers, judge_ok = {}, False

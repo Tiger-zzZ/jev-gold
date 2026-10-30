@@ -19,7 +19,7 @@ from . import checkpoint
 from .config import Config
 from .gate import decide
 from .ingest import fred, gdelt
-from .judge import make_judge
+from .judge import JevAccessError, make_judge
 from .loop import _load_dotenv
 from .state import build_state
 
@@ -130,7 +130,7 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
     info = checkpoint.run_info(cfg)
     existing = checkpoint.load(json_path, "id", info) if resume else {}
     rerun = rerun or set()
-    symbol, closes = _gold_history()
+    closes = None
     judge = make_judge(
         cfg.judge_backend,
         api_key=cfg.jev_api_key,
@@ -144,6 +144,8 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
             rows.append(existing[ev["id"]])
             print(f"[{ev['id']}] resume skip (judge_ok)", flush=True)
             continue
+        if closes is None:
+            symbol, closes = _gold_history()
         day = date.fromisoformat(ev["date"])
         yesterday = day - timedelta(days=1)
         print(f"[{ev['id']}] {ev['date']} {ev['kind']} …", flush=True)
@@ -189,6 +191,9 @@ def run(cfg: Config, out_dir: Path, resume: bool, rerun: set[str] | None = None)
                 result = judge.evaluate(state)
                 action, reason = decide(result)
                 judge_ok = True
+            except JevAccessError as exc:
+                print(exc, file=sys.stderr)
+                return 1
             except Exception as exc:
                 print(f"  Jev fail: {exc}", file=sys.stderr, flush=True)
                 action, reason = "hold", f"jev_error:{exc}"

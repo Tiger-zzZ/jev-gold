@@ -16,7 +16,7 @@ from . import db
 from .config import Config
 from .gate import HOLD, decide
 from .ingest import fred, gdelt, price
-from .judge import make_judge
+from .judge import JevAccessError, make_judge
 from .state import build_state
 
 LOOP_INTERVAL_S = 15 * 60
@@ -123,15 +123,17 @@ def main() -> int:
     _load_dotenv()
     cfg = Config.from_env()
 
-    if args.once:
-        return run_once(cfg)
-
     while True:
         try:
-            run_once(cfg)
-        except KeyboardInterrupt:
-            raise
-        except Exception as exc:  # 循环级兜底，绝不中断常驻进程
+            status = run_once(cfg)
+            if args.once:
+                return status
+        except JevAccessError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        except Exception as exc:
+            if args.once:
+                raise
             print(f"[loop] 未捕获异常（继续运行）：{exc}", file=sys.stderr, flush=True)
         time.sleep(LOOP_INTERVAL_S)
 

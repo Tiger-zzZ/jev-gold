@@ -1,14 +1,26 @@
 """SQLite 四表 roundtrip。"""
 from __future__ import annotations
 
+import io
 import unittest
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from jev_gold import db, loop
 from jev_gold.config import Config
+from jev_gold.judge import JevAccessError
 
 
 class DbTests(unittest.TestCase):
+    def test_forever_stops_after_gateway_access_denial(self):
+        with patch("sys.argv", ["loop", "--forever"]), patch("jev_gold.loop._load_dotenv"), \
+             patch.object(Config, "from_env"), patch.object(loop, "run_once", side_effect=JevAccessError(403)) as run, \
+             patch.object(loop.time, "sleep", side_effect=AssertionError("unexpected retry")), \
+             redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(loop.main(), 1)
+            self.assertIn("Jev HTTP 403", stderr.getvalue())
+            run.assert_called_once()
+
     @patch("jev_gold.loop.make_judge")
     @patch("jev_gold.loop.price.gold_snapshot", return_value={"last": None})
     @patch("jev_gold.loop.gdelt.gold_headlines", return_value=[])

@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -120,6 +121,25 @@ class WriteMdTests(unittest.TestCase):
         self.assertIn("Long signals: 0", text)
         self.assertIn("| 0.40–0.60 | 1 | 1 |", text)
         self.assertIn("| 0.80–1.00 | 0 | 0 |", text)
+
+
+class GatewayTests(unittest.TestCase):
+    @patch("jev_gold.judge.requests.post")
+    def test_forbidden_stops_batch_without_another_model_call(self, post):
+        cfg = Config(None, "test", None, "test", ":memory:", "jev")
+        post.return_value.status_code = 403
+        post.return_value.text = "sensitive"
+        closes = pd.Series(range(100, 160), index=pd.date_range("2022-02-01", periods=60, freq="B"))
+        with tempfile.TemporaryDirectory() as td, \
+             patch("jev_gold.backtest.EVENTS", EVENTS[:2]), \
+             patch("jev_gold.backtest._gold_history", return_value=("GLD", closes)), \
+             patch("jev_gold.ingest.gdelt.conflict_pulse_for_date", return_value={}), \
+             redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(run(cfg, Path(td), resume=True), 1)
+            post.assert_called_once()
+            self.assertIn("Jev HTTP 403", stderr.getvalue())
+            self.assertNotIn("sensitive", stderr.getvalue())
+            self.assertFalse((Path(td) / "event_study.json").exists())
 
 
 class SkipJevWhenPulseMissingTests(unittest.TestCase):

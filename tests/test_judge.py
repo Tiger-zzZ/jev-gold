@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import requests
 
-from jev_gold.judge import JevJudge, MockJudge, QUESTIONS, QUESTIONS_V2, _to_api_questions
+from jev_gold.judge import JevAccessError, JevJudge, MockJudge, QUESTIONS, QUESTIONS_V2, _to_api_questions
 
 
 class ToApiQuestionsTests(unittest.TestCase):
@@ -80,11 +80,14 @@ class RequestTests(unittest.TestCase):
 
     @patch("jev_gold.judge.requests.post")
     def test_no_retry_or_response_body_on_auth_error(self, post):
-        post.return_value.status_code = 401
-        post.return_value.text = "sensitive"
-        with self.assertRaisesRegex(RuntimeError, "^Jev HTTP 401$"):
-            JevJudge("test", None).evaluate({})
-        post.assert_called_once()
+        for status in (401, 402, 403):
+            post.reset_mock()
+            post.return_value.status_code = status
+            post.return_value.text = "sensitive"
+            with self.assertRaisesRegex(JevAccessError, f"^Jev HTTP {status}") as ctx:
+                JevJudge("test", None).evaluate({})
+            self.assertNotIn("sensitive", str(ctx.exception))
+            post.assert_called_once()
 
     @patch("jev_gold.judge.requests.post", side_effect=requests.ReadTimeout("sensitive"))
     def test_read_timeout_does_not_repeat_a_billable_call(self, post):

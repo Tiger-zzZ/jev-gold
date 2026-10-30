@@ -214,6 +214,19 @@ def _validate_answers(answers: Any, questions: dict[str, dict[str, Any]]) -> Non
             raise ValueError(f"Invalid Jev probability for {name}")
 
 
+class JevAccessError(RuntimeError):
+    """A later window cannot repair authentication, credit or model restrictions."""
+
+    HINTS = {
+        401: "Check JEV_API_KEY for the configured AI Gateway.",
+        402: "Check your AI Gateway credit balance and spending limits.",
+        403: "Check AI Gateway model access policies and credit eligibility for Jev.",
+    }
+
+    def __init__(self, status: int):
+        super().__init__(f"Jev HTTP {status}. {self.HINTS[status]} Stopping before the next request.")
+
+
 class JevJudge:
     """真实 Jev 调用：Vercel AI Gateway TypeSafe 兼容端点。
 
@@ -260,6 +273,8 @@ class JevJudge:
                     break
             time.sleep(1.5 * (attempt + 1))
 
+        if resp.status_code in JevAccessError.HINTS:
+            raise JevAccessError(resp.status_code)
         if not 200 <= resp.status_code < 300:
             raise RuntimeError(f"Jev HTTP {resp.status_code}")
         try:
