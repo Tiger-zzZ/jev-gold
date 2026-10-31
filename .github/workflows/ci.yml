@@ -1,0 +1,30 @@
+name: Verify Jev study
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e .
+      - name: Check decisions and scores offline
+        run: python -m unittest discover -s tests
+      - name: Render charts from archived records
+        run: |
+          python -m jev_gold.chart --out reports/event_chart.png
+          python -m jev_gold.calibration_chart --out reports/calibration_chart.png
